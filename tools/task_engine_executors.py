@@ -67,7 +67,6 @@ AGY_PREFLIGHT_REQUIRED_MODELS = (GEMINI_HIGH, GEMINI_PRO_HIGH)
 CHATGPT_APP_BRIDGE_WRAPPER = Path("/Users/Shared/OpenClaw/chatgpt_app_bridge_http_cli.py")
 GPT_BRIDGE_BUSY_OR_UNSAFE = "GPT_BRIDGE_BUSY_OR_UNSAFE"
 GPT_BRIDGE_DEFAULT_TIMEOUT_S = 360
-GPT_BRIDGE_DEFAULT_SETTLE_S = 60
 _GPT_BRIDGE_LAST_EXECUTOR_MODEL = "GPT Bridge"
 AGY_KEYCHAIN_FALSE_NEGATIVE = "AGY_KEYCHAIN_TIMEOUT_FALSE_NEGATIVE"
 AGY_TIMEOUT_RESPONSE = "AGY_TIMEOUT_RESPONSE"
@@ -3252,7 +3251,6 @@ def _run_gpt_bridge_calibration(prompt: str) -> str:
     command_value = os.getenv("HERMES_GPT_BRIDGE_CMD", "").strip() or _hermes_env_value("HERMES_GPT_BRIDGE_CMD")
     url_value = os.getenv("HERMES_GPT_BRIDGE_URL", "").strip() or _hermes_env_value("HERMES_GPT_BRIDGE_URL")
     timeout_s = _gpt_bridge_timeout_s()
-    settle_s = _gpt_bridge_settle_s()
     if command_value:
         _GPT_BRIDGE_LAST_EXECUTOR_MODEL = "GPT Bridge"
         command = shlex.split(command_value)
@@ -3271,37 +3269,13 @@ def _run_gpt_bridge_calibration(prompt: str) -> str:
                 + _redact_secret_text((result.stderr or result.stdout or f"returncode={result.returncode}")[:1000])
             )
         return (result.stdout or "").strip()
-    if url_value:
-        _GPT_BRIDGE_LAST_EXECUTOR_MODEL = "GPT Bridge"
-        payload: dict[str, Any] = {"prompt": prompt, "timeout": timeout_s}
-        if settle_s > 0:
-            payload["settle_seconds"] = settle_s
-        body = json.dumps(payload).encode("utf-8")
-        request = urllib.request.Request(
-            url_value,
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=timeout_s + 10) as response:
-                text = response.read().decode("utf-8", errors="replace")
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace") if exc.fp else str(exc)
-            raise RuntimeError(f"GPT_BRIDGE_HTTP_{int(exc.code)}:{_redact_secret_text(detail)}") from exc
-        try:
-            data = json.loads(text)
-        except json.JSONDecodeError:
-            return text.strip()
-        for key in ("content", "text", "output", "message"):
-            value = data.get(key) if isinstance(data, dict) else None
-            if isinstance(value, str) and value.strip():
-                return value.strip()
-        return text.strip()
+    # Both the explicit local HTTP route and auto-discovery use the authenticated
+    # wrapper; it validates the CLI envelope instead of treating JSON as prose.
+    if url_value and url_value != "http://127.0.0.1:18890/ask":
+        raise RuntimeError("GPT_BRIDGE_UNSUPPORTED_URL")
     wrapper = _discover_chatgpt_app_bridge_wrapper()
     if wrapper:
-        _GPT_BRIDGE_LAST_EXECUTOR_MODEL = "ChatGPT App Bridge"
-        return _run_chatgpt_app_bridge_wrapper(wrapper, prompt, timeout_s=timeout_s, settle_s=settle_s)
+        return _run_chatgpt_app_bridge_wrapper(wrapper, prompt, timeout_s=timeout_s)
     raise RuntimeError("GPT_BRIDGE_NOT_CONFIGURED")
 
 
@@ -3333,12 +3307,11 @@ def _decision_engine_bridge_script() -> Path | None:
     return None
 
 
-def _run_chatgpt_app_bridge_wrapper(wrapper: Path, prompt: str, *, timeout_s: int, settle_s: int) -> str:
-    command = [sys.executable, str(wrapper), prompt, "--timeout", str(timeout_s)]
-    if settle_s > 0:
-        command.extend(["--settle", str(settle_s)])
+def _run_chatgpt_app_bridge_wrapper(wrapper: Path, prompt: str, *, timeout_s: int) -> str:
+    global _GPT_BRIDGE_LAST_EXECUTOR_MODEL
+    command = [sys.executable, str(wrapper), "-", "--timeout", str(timeout_s)]
     result = subprocess.run(
-        command,
+        command, input=prompt,
         capture_output=True,
         text=True,
         timeout=timeout_s + 30,
@@ -3350,13 +3323,13 @@ def _run_chatgpt_app_bridge_wrapper(wrapper: Path, prompt: str, *, timeout_s: in
         raise RuntimeError(f"{_gpt_bridge_failure_code(detail)}:{detail}")
     try:
         data = json.loads(stdout)
-    except json.JSONDecodeError:
-        if stdout.strip():
-            return stdout.strip()
-        raise RuntimeError("GPT_BRIDGE_WRAPPER_EMPTY_OUTPUT")
-    ok = bool(data.get("success") or data.get("ok"))
-    content = _first_text_value(data, ("response", "text", "content", "output", "message"))
-    if ok and content:
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("GPT_BRIDGE_WRAPPER_INVALID_JSON") from exc
+    if not isinstance(data, dict):
+        raise RuntimeError("GPT_BRIDGE_WRAPPER_INVALID_RESPONSE")
+    content = _first_text_value(data, ("response",))
+    if data.get("ok") is True and data.get("method") == "codex_cli" and content:
+        _GPT_BRIDGE_LAST_EXECUTOR_MODEL = data.get("observed_model") or data.get("model") or "Codex CLI"
         return content
     error = _redact_secret_text(str(data.get("error") or "GPT Bridge wrapper returned no content"))
     raise RuntimeError(f"{_gpt_bridge_failure_code(error)}:{error}")
@@ -3399,17 +3372,6 @@ def _gpt_bridge_timeout_s() -> int:
         return GPT_BRIDGE_DEFAULT_TIMEOUT_S
 
 
-def _gpt_bridge_settle_s() -> int:
-    raw = (
-        os.getenv("HERMES_GPT_BRIDGE_SETTLE_S", "").strip()
-        or os.getenv("HERMES_GPT_BRIDGE_SETTLE_SECONDS", "").strip()
-        or _hermes_env_value("HERMES_GPT_BRIDGE_SETTLE_S")
-        or _hermes_env_value("HERMES_GPT_BRIDGE_SETTLE_SECONDS")
-    )
-    try:
-        return max(0, min(int(raw or str(GPT_BRIDGE_DEFAULT_SETTLE_S)), 180))
-    except ValueError:
-        return GPT_BRIDGE_DEFAULT_SETTLE_S
 
 
 def _gpt_bridge_header_retry_wait_s() -> float:

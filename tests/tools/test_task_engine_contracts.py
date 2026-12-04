@@ -5998,7 +5998,7 @@ def test_external_calibration_discovers_chatgpt_app_bridge_wrapper_without_env(m
     assert executors._discover_chatgpt_app_bridge_wrapper() == wrapper
 
 
-def test_gpt_bridge_timeout_and_settle_defaults(monkeypatch):
+def test_gpt_bridge_timeout_default(monkeypatch):
     import tools.task_engine_executors as executors
 
     for key in (
@@ -6010,7 +6010,6 @@ def test_gpt_bridge_timeout_and_settle_defaults(monkeypatch):
     monkeypatch.setattr(executors, "_hermes_env_value", lambda key: "")
 
     assert executors._gpt_bridge_timeout_s() == 360
-    assert executors._gpt_bridge_settle_s() == 60
 
 
 def test_external_calibration_wrapper_success_uses_gpt_bridge_without_gemini(monkeypatch, tmp_path: Path):
@@ -6021,8 +6020,8 @@ def test_external_calibration_wrapper_success_uses_gpt_bridge_without_gemini(mon
     wrapper.write_text(
         "import json, sys\n"
         "assert sys.argv[sys.argv.index('--timeout') + 1] == '360'\n"
-        "assert sys.argv[sys.argv.index('--settle') + 1] == '60'\n"
-        "print(json.dumps({'success': True, 'response': " + repr(COMPLETE_EXTERNAL_CALIBRATION_MINIMUM_FIELDS) + "}))\n",
+        "assert '--settle' not in sys.argv and sys.argv[1] == '-' and sys.stdin.read()\n"
+        "print(json.dumps({'ok': True, 'method':'codex_cli', 'observed_model':'gpt-test', 'response': " + repr(COMPLETE_EXTERNAL_CALIBRATION_MINIMUM_FIELDS) + "}))\n",
         encoding="utf-8",
     )
     monkeypatch.delenv("HERMES_GPT_BRIDGE_CMD", raising=False)
@@ -6042,8 +6041,8 @@ def test_external_calibration_wrapper_success_uses_gpt_bridge_without_gemini(mon
     executor = NoGeminiExecutor()
     output = executor.run_external_calibration(stage, {"prompt": "calibrate this"})
 
-    assert executor.last_executor_models["external_calibration"] == "ChatGPT App Bridge"
-    assert "executor_model: ChatGPT App Bridge" in output
+    assert executor.last_executor_models["external_calibration"] == "gpt-test"
+    assert "executor_model: gpt-test" in output
     assert "calibration_verdict" in output
     assert secret not in output
 
@@ -6077,6 +6076,25 @@ def test_external_calibration_wrapper_failure_falls_back_to_gemini(monkeypatch, 
     assert executor.last_executor_models["external_calibration"] == GEMINI_PRO_HIGH
     assert "GPT_BRIDGE_UNAVAILABLE:GPT_BRIDGE_BUSY_OR_UNSAFE" in output
     assert "calibration_verdict" in output
+
+
+def test_explicit_local_gpt_url_returns_only_successful_cli_body(monkeypatch, tmp_path):
+    import tools.task_engine_executors as executors
+    import pytest
+
+    wrapper = tmp_path / "client.py"
+    monkeypatch.setenv("HERMES_GPT_BRIDGE_URL", "http://127.0.0.1:18890/ask")
+    monkeypatch.delenv("HERMES_GPT_BRIDGE_CMD", raising=False)
+    monkeypatch.setattr(executors, "_hermes_env_value", lambda key: "")
+    monkeypatch.setattr(executors, "CHATGPT_APP_BRIDGE_WRAPPER", wrapper)
+    for payload in ({"ok": True, "method": "codex_cli", "response": "audit"},
+                    {"ok": False, "response": "stale"}, {"ok": True, "content": "wrong"}):
+        wrapper.write_text("print(" + repr(json.dumps(payload)) + ")")
+        if payload.get("method") == "codex_cli":
+            assert executors._run_gpt_bridge_calibration("fixture") == "audit"
+        else:
+            with pytest.raises(RuntimeError):
+                executors._run_gpt_bridge_calibration("fixture")
 
 
 def test_external_calibration_wrapper_absent_and_env_absent_not_configured(monkeypatch, tmp_path: Path):

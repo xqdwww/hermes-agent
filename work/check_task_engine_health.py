@@ -124,7 +124,7 @@ def _preflight_checks() -> dict[str, Any]:
 
 
 def _bridge_health() -> dict[str, Any]:
-    url = os.getenv("HERMES_GPT_BRIDGE_URL", "http://127.0.0.1:18890/health")
+    url = "http://127.0.0.1:18890/health"
     started = time.time()
     try:
         with urllib.request.urlopen(url, timeout=5) as response:
@@ -135,7 +135,7 @@ def _bridge_health() -> dict[str, Any]:
         except json.JSONDecodeError:
             parsed = {"raw": body[:500]}
         return {
-            "passed": True,
+            "passed": isinstance(parsed, dict) and parsed.get("status") == "ok" and parsed.get("backend") == "codex_cli",
             "url": url,
             "elapsed_seconds": round(time.time() - started, 2),
             "response": parsed,
@@ -265,7 +265,7 @@ def main() -> int:
         "external_dependencies": {
             "agy": "requires logged-in Antigravity with Gemini 3.5 Flash (High) and Gemini 3.1 Pro (High)",
             "omlx": "requires OMLX_API_KEY from env or ~/.hermes/.env and visible R1 actual model",
-            "gpt_bridge": "requires ChatGPT App Bridge worker health at http://127.0.0.1:18890/health",
+            "gpt_bridge": "requires Codex CLI bridge at http://127.0.0.1:18890/health",
             "ddgs": "not exercised by health script; covered by adapter tests and full/smoke runs",
         },
     }
